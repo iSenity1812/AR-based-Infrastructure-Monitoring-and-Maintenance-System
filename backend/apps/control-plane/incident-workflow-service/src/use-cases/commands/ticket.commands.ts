@@ -11,6 +11,7 @@ import {
   type TicketAssetReference,
 } from '@domain/entities/ticket.entity';
 import type { IncidentRepositoryPort } from '@domain/ports/incident-repository.port';
+import { deriveEffectiveIncidentStatus } from '@domain/policies/incident-ticket-status.policy';
 import type {
   ObjectStoragePort,
   PresignedUploadTarget,
@@ -60,6 +61,8 @@ export interface TransitionTicketStatusCommand {
 
 export interface AddTicketCommentCommand {
   actorUserId: string;
+  actorDisplayName?: string;
+  actorRole?: string;
   comment: string;
 }
 
@@ -107,6 +110,8 @@ function sanitizeFileName(fileName: string): string {
 function createActivity(input: {
   type: TicketActivityType;
   actorUserId: string;
+  actorDisplayName?: string;
+  actorRole?: string;
   fromUserId?: string | null;
   toUserId?: string | null;
   message?: string;
@@ -115,6 +120,8 @@ function createActivity(input: {
     id: randomUUID(),
     type: input.type,
     actorUserId: input.actorUserId,
+    actorDisplayName: input.actorDisplayName,
+    actorRole: input.actorRole,
     fromUserId: input.fromUserId ?? null,
     toUserId: input.toUserId ?? null,
     message: input.message,
@@ -240,7 +247,10 @@ export class DeleteTicketUseCase {
 }
 
 export class TransitionTicketStatusUseCase {
-  constructor(private readonly ticketRepository: TicketRepositoryPort) {}
+  constructor(
+    private readonly ticketRepository: TicketRepositoryPort,
+    private readonly incidentRepository: IncidentRepositoryPort,
+  ) {}
 
   async execute(
     ticketId: string,
@@ -321,7 +331,39 @@ export class TransitionTicketStatusUseCase {
       throw new NotFoundUseCaseError(`Ticket ${ticketId} was not found.`);
     }
 
+    await this.syncLinkedIncidentStatus(updated);
+
     return updated;
+  }
+
+  private async syncLinkedIncidentStatus(ticket: TicketEntity): Promise<void> {
+    const incidentId = ticket.props.incidentId;
+    if (!incidentId) {
+      return;
+    }
+
+    const incident = await this.incidentRepository.findById(incidentId);
+    if (!incident) {
+      return;
+    }
+
+    const linkedTickets = await this.ticketRepository.findMany({ incidentId });
+    if (linkedTickets.length === 0) {
+      return;
+    }
+
+    const nextIncidentStatus = deriveEffectiveIncidentStatus(
+      incident,
+      linkedTickets,
+    );
+
+    if (incident.props.status === nextIncidentStatus) {
+      return;
+    }
+
+    await this.incidentRepository.update(incidentId, {
+      status: nextIncidentStatus,
+    });
   }
 }
 
@@ -476,6 +518,8 @@ export class AddTicketCommentUseCase {
         createActivity({
           type: TicketActivityType.COMMENT_ADDED,
           actorUserId: command.actorUserId,
+          actorDisplayName: command.actorDisplayName,
+          actorRole: command.actorRole,
           message: comment,
         }),
       ],
